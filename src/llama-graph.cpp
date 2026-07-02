@@ -1678,6 +1678,11 @@ ggml_tensor * llm_graph_context::build_ffn(
                     cb(cur, "ffn_act", il);
                 }
             } break;
+        case LLM_FFN_GELU_ERF:
+            {
+                cur = ggml_gelu_erf(ctx0, cur);
+                cb(cur, "ffn_gelu_erf", il);
+            } break;
         case LLM_FFN_RELU:
             if (gate && type_gate == LLM_FFN_PAR) {
                 cur = ggml_reglu_split(ctx0, cur, tmp);
@@ -3350,6 +3355,8 @@ void llm_graph_context::build_pooling(
                     }
                     if (arch == LLM_ARCH_MODERN_BERT) {
                         cur = ggml_gelu(ctx0, cur);
+                    } else if (arch == LLM_ARCH_DEBERTA_V2) {
+                        cur = ggml_gelu_erf(ctx0, cur);
                     } else {
                         cur = ggml_tanh(ctx0, cur);
                     }

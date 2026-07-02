@@ -141,7 +141,15 @@ class BertModel(TextModel):
 
             add_prefix = tokenizer.add_prefix_space  # ty: ignore[unresolved-attribute]
             remove_whitespaces = tokenizer.clean_up_tokenization_spaces  # ty: ignore[unresolved-attribute]
-            precompiled_charsmap = b64decode(tokenizer_json["normalizer"]["precompiled_charsmap"])
+
+            normalizer = tokenizer_json.get("normalizer") or {}
+            charsmap_b64 = normalizer.get("precompiled_charsmap")
+            if charsmap_b64 is None and normalizer.get("type") == "Sequence":
+                for sub in normalizer.get("normalizers", []):
+                    if sub.get("type") == "Precompiled":
+                        charsmap_b64 = sub.get("precompiled_charsmap")
+                        break
+            precompiled_charsmap = b64decode(charsmap_b64) if charsmap_b64 else b""
 
             vocab_size = max(self.hparams.get("vocab_size", 0), tokenizer.vocab_size)  # ty: ignore[unresolved-attribute]
         else:
@@ -625,6 +633,61 @@ class ModernBertModel(BertModel):
             if name == "classifier.weight":
                 name = "classifier.out_proj.weight"
 
+            if name == "classifier.bias":
+                name = "classifier.out_proj.bias"
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("DebertaV2Model", "DebertaV2ForSequenceClassification", "DebertaV2ForMaskedLM")
+class DebertaV2Model(BertModel):
+    model_arch = gguf.MODEL_ARCH.DEBERTA_V2
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # DebertaV2ForSequenceClassification checkpoints (e.g. Llama-Prompt-Guard-2)
+        # ship without id2label; recover the label count from the classifier weight
+        if not self.cls_out_labels and "SequenceClassification" in "".join(self.hparams.get("architectures", [])):
+            n_labels = self.hparams.get("num_labels")
+            if not n_labels:
+                for name, tensor in self.get_tensors():
+                    if name in ("classifier.weight", "classifier.out_proj.weight"):
+                        n_labels = tensor.shape[0]
+                        break
+            if n_labels:
+                self.cls_out_labels = {i: f"LABEL_{i}" for i in range(int(n_labels))}
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        position_buckets = self.hparams.get("position_buckets")
+        if position_buckets is None or position_buckets <= 0:
+            position_buckets = self.hparams.get("max_relative_positions", 512)
+        self.gguf_writer.add_relative_attn_buckets_count(2 * position_buckets)
+
+    def set_vocab(self):
+        self._xlmroberta_set_vocab()
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, gen = item
+
+        if name.startswith("deberta."):
+            name = name[8:]
+
+        if name.startswith("lm_predictions."):
+            return None
+
+        # the ContextPooler (pooler.dense) is the classification head for
+        # DebertaV2ForSequenceClassification, so keep it (BertModel drops it)
+        if name in ("pooler.dense.weight", "pooler.dense.bias"):
+            return (name, gen)
+
+        return super().filter_tensors((name, gen))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if self.cls_out_labels:
+            if name == "classifier.weight":
+                name = "classifier.out_proj.weight"
             if name == "classifier.bias":
                 name = "classifier.out_proj.bias"
 
